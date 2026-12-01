@@ -21,7 +21,11 @@ def transform_data(all_data: list) -> pd.DataFrame:
 
     df = pd.DataFrame(all_data, columns=columns)
 
-    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms")
+    df["open_time"] = pd.to_datetime(
+        df["open_time"],
+        unit="ms",
+        utc=True,
+    )
 
     numeric_columns = [
         "open",

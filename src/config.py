@@ -9,7 +9,7 @@ START_DATE = datetime(
 )
 
 END_DATE = datetime(
-    2026, 1, 10,
+    2026, 1, 15,
     tzinfo=timezone.utc
 )
 

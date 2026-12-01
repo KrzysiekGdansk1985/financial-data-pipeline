@@ -1,261 +1,112 @@
-# Financial Data Pipeline
+# Financial Data Engineering & Analytics Pipeline
 
-Pipeline ETL do pobierania, przetwarzania, walidacji, przechowywania i analizy danych rynkowych BTCUSDT z Binance API.
+A Python ETL pipeline that ingests daily BTCUSDT market data from the Binance REST API, validates and stores OHLCV records in PostgreSQL, and calculates daily returns using SQL.
 
-Projekt został wykonany w celu praktycznego rozwijania umiejętności z zakresu **Data Engineering**, w szczególności ETL, pracy z API, jakości danych, PostgreSQL, SQL, testowania, Dockera, Docker Compose oraz CI/CD.
+This portfolio project demonstrates incremental ingestion, data quality checks, idempotent database writes, automated testing, containerization and CI/CD.
 
----
+## Architecture
 
-## Cel projektu
-
-Celem projektu jest stworzenie kompletnego pipeline'u przetwarzającego historyczne dane BTCUSDT.
-
-Pipeline:
-
-1. pobiera dane z Binance API,
-2. przekształca dane do odpowiednich typów,
-3. sprawdza ich poprawność,
-4. zapisuje poprawne dane do PostgreSQL,
-5. wykonuje dodatkową analizę przy użyciu SQL.
-
-Projekt zawiera również automatyczne testy jednostkowe i integracyjne, kontrolę jakości kodu, konteneryzację aplikacji i bazy danych oraz proces CI/CD z wykorzystaniem GitHub Actions i Docker Hub.
-
----
-
-## Architektura
-
-```text
-               Binance API
-                   │
-                   ▼
-                EXTRACT
-                   │
-                   ▼
-               TRANSFORM
-                   │
-                   ▼
-                VALIDATE
-                   │
-             ┌─────┴─────┐
-             │           │
-          poprawne     błędne
-             │           │
-             ▼           ▼
-            LOAD        STOP
-             │
-             ▼
-         PostgreSQL
-          btc_ohlcv
-             │
-             ▼
-            SQL
-        LAG(close)
-             │
-             ▼
-       Daily returns
+``` mermaid
+flowchart TD
+    DB[(PostgreSQL 17)] -->|MAX open_time| S[Determine start date]
+    S -->|New dates available| E[Extract: Binance API]
+    S -->|No new dates| N[Stop]
+    E --> T[Transform: Pandas]
+    T --> V{Validate}
+    V -->|Invalid| F[Stop with error]
+    V -->|Valid| L[Load: UPSERT]
+    L --> DB
+    L --> A[SQL: daily returns]
 ```
 
-Środowisko kontenerowe:
+## Key features
 
-```text
-             Docker Compose
-                   │
-          ┌────────┴────────┐
-          │                 │
-          ▼                 ▼
-        app                db
-   Python pipeline     PostgreSQL 17
-          │                 │
-          └───────►─────────┘
-                            │
-                            ▼
-                     postgres_data
-                     named volume
+- **Extract:** daily BTCUSDT OHLCV candles from `/api/v3/klines`, retrieved in configurable batches using Requests, with request timeouts and HTTP error handling.
+- **Transform:** Pandas DataFrame construction, numeric OHLCV conversion and UTC-aware timestamps using `pd.to_datetime(..., unit="ms", utc=True)`.
+- **Validate:** reject empty datasets, missing values, duplicates, unsorted timestamps and invalid OHLC price relationships.
+- **Load:** PostgreSQL UPSERT keyed by `open_time`, preventing duplicate keys when records are written again.
+- **Incremental ingestion:** query the latest stored timestamp and fetch only subsequent daily candles within the configured date range.
+- **Analytics:** calculate daily returns in PostgreSQL using the `LAG()` window function.
+- **Observability:** Python logging for pipeline execution, API responses, record counts and validation.
+
+## Incremental loading
+
+The pipeline creates the target table if necessary and queries:
+
+``` sql
+SELECT MAX(open_time) FROM btc_ohlcv;
 ```
 
-Serwis `app` komunikuje się z PostgreSQL przez wewnętrzną sieć Docker Compose, używając nazwy serwisu `db` jako hosta.
+If the table is empty, ingestion starts at `START_DATE`. Otherwise, the next start date is the latest stored timestamp plus one day. If that date exceeds `END_DATE`, the pipeline exits without fetching data.
 
----
+| Latest stored date (UTC) | Configured end date | Result                                               |
+|--------------------------|---------------------|------------------------------------------------------|
+| None                     | 2026-01-15          | Fetch January 1–15, assuming START_DATE is January 1 |
+| 2026-01-10               | 2026-01-15          | Fetch January 11–15                                  |
+| 2026-01-15               | 2026-01-15          | No new data to fetch                                 |
 
-## Przebieg pipeline'u
+Incremental loading reduces redundant API requests; UPSERT protects against duplicate keys and supports updates when a record is explicitly reloaded. The current watermark strategy does not automatically repair historical gaps or refresh previously stored candles.
 
-### 1. Extract – pobieranie danych
+## Database and analytics
 
-Dane historyczne BTCUSDT są pobierane z **Binance API** przy użyciu biblioteki `requests`.
+Table: `btc_ohlcv`.
 
-Pipeline umożliwia pobieranie danych w partiach, dzięki czemu cały zakres danych nie musi być pobierany w jednym żądaniu.
+| Column    | PostgreSQL type | Constraint  |
+|-----------|-----------------|-------------|
+| open_time | TIMESTAMPTZ     | PRIMARY KEY |
+| open      | NUMERIC         | NOT NULL    |
+| high      | NUMERIC         | NOT NULL    |
+| low       | NUMERIC         | NOT NULL    |
+| close     | NUMERIC         | NOT NULL    |
+| volume    | NUMERIC         | NOT NULL    |
 
----
+Timestamps are handled in UTC throughout ingestion. PostgreSQL stores the instant represented by `TIMESTAMPTZ`; its displayed time zone depends on the database session.
 
-### 2. Transform – przetwarzanie danych
+The SQL analysis in `sql/daily_returns.sql` uses:
 
-Dane otrzymane z API są przekształcane do postaci `Pandas DataFrame`.
-
-Transformacja obejmuje między innymi:
-
-- konwersję timestampów do typu `datetime`,
-- konwersję wartości OHLCV ze stringów do typów numerycznych,
-- przygotowanie uporządkowanego zbioru danych do dalszego przetwarzania.
-
----
-
-### 3. Validate – walidacja danych
-
-Przed zapisaniem danych wykonywane są podstawowe kontrole jakości.
-
-Sprawdzane są między innymi:
-
-- czy zbiór danych nie jest pusty,
-- czy występują wartości `NULL` / brakujące,
-- czy występują duplikaty,
-- czy timestampy są uporządkowane,
-- czy wartości OHLC są ze sobą logicznie zgodne.
-
-Dla danych OHLC sprawdzane jest między innymi, czy:
-
-```text
-High >= Open
-High >= Low
-High >= Close
-
-Low <= Open
-Low <= High
-Low <= Close
-```
-
-oraz czy wartości cen są nieujemne.
-
-Jeżeli walidacja zakończy się niepowodzeniem, pipeline zostaje zatrzymany i dane nie są zapisywane.
-
----
-
-### 4. Load – zapis do PostgreSQL
-
-Poprawnie zwalidowane dane są zapisywane do tabeli:
-
-```text
-btc_ohlcv
-```
-
-Tabela przechowuje:
-
-```text
-open_time
-open
-high
-low
-close
-volume
-```
-
-Kolumna `open_time` jest kluczem głównym (`PRIMARY KEY`).
-
-Podczas zapisu wykorzystywany jest mechanizm UPSERT:
-
-```sql
-INSERT INTO btc_ohlcv (...)
-VALUES (...)
-ON CONFLICT (open_time)
-DO UPDATE SET ...;
-```
-
-Jeżeli rekord z danym `open_time` jeszcze nie istnieje, zostaje dodany.
-
-Jeżeli rekord już istnieje, jego wartości OHLCV zostają zaktualizowane.
-
-Pozwala to ponownie uruchamiać pipeline bez tworzenia duplikatów dla tego samego `open_time`.
-
----
-
-## PostgreSQL
-
-Połączenie z PostgreSQL realizowane jest przy użyciu biblioteki `psycopg`.
-
-Kod odpowiedzialny za komunikację z bazą znajduje się w:
-
-```text
-src/db.py
-```
-
-Moduł zawiera funkcje odpowiedzialne za:
-
-- pobranie konfiguracji połączenia,
-- utworzenie tabeli `btc_ohlcv`,
-- zapis danych do PostgreSQL,
-- odczyt danych z PostgreSQL.
-
-Definicja tabeli znajduje się w:
-
-```text
-sql/create_btc_ohlcv.sql
-```
-
----
-
-## Analiza danych – PostgreSQL i SQL
-
-Po zapisaniu danych pipeline wykonuje dodatkową analizę SQL bezpośrednio na danych znajdujących się w PostgreSQL.
-
-Zapytanie:
-
-```text
-sql/daily_returns.sql
-```
-
-oblicza dzienny zwrot na podstawie ceny zamknięcia.
-
-Wykorzystywana jest funkcja okna:
-
-```sql
+``` sql
 LAG(close) OVER (ORDER BY open_time)
 ```
 
-Pozwala ona pobrać cenę zamknięcia z poprzedniego rekordu według kolejności czasowej.
+Daily return is `(close - previous_close) / previous_close`. The first row has no previous closing price, so its return is NULL. This compares consecutive stored records; missing calendar days are not automatically filled.
 
-Dzienny zwrot obliczany jest jako:
+## Technology stack
 
-```text
-(close - previous_close) / previous_close
-```
+| Area                         | Technologies                    |
+|------------------------------|---------------------------------|
+| Ingestion and transformation | Python 3.13, Requests, Pandas   |
+| Storage and analytics        | PostgreSQL 17, SQL, psycopg     |
+| Configuration and logging    | python-dotenv, Python logging   |
+| Testing and quality          | pytest, pytest-cov, Ruff        |
+| Infrastructure               | Docker, Docker Compose          |
+| Version control and CI/CD    | Git, GitHub Actions, Docker Hub |
 
-Dla pierwszego rekordu `daily_return` przyjmuje wartość `NULL`, ponieważ nie istnieje wcześniejsza cena zamknięcia.
+## Repository structure
 
----
-
-## Struktura projektu
-
-```text
+``` text
 financial-data-pipeline/
-│
-├── .github/
-│   └── workflows/
-│       └── ci.yml
-│
+├── .github/workflows/ci.yml
 ├── sql/
 │   ├── create_btc_ohlcv.sql
 │   └── daily_returns.sql
-│
 ├── src/
-│   ├── main.py
 │   ├── config.py
 │   ├── db.py
 │   ├── extract.py
-│   ├── transform.py
-│   ├── validate.py
+│   ├── logger_config.py
+│   ├── main.py
 │   ├── sql_runner.py
-│   └── logger_config.py
-│
+│   ├── transform.py
+│   └── validate.py
 ├── tests/
 │   ├── conftest.py
+│   ├── test_db.py
 │   ├── test_extract.py
 │   ├── test_integration_postgres.py
 │   ├── test_main.py
 │   ├── test_sql_runner.py
 │   ├── test_transform.py
 │   └── test_validate.py
-│
-├── .dockerignore
-├── .gitignore
 ├── compose.yaml
 ├── Dockerfile
 ├── pytest.ini
@@ -264,668 +115,130 @@ financial-data-pipeline/
 └── README.md
 ```
 
----
+## Getting started
 
-## Konfiguracja pipeline'u
+Prerequisites: Python 3.13 for local execution, Docker with Compose, and access to the Binance API.
 
-Parametry pobierania danych znajdują się w:
+Clone the repository:
 
-```text
-src/config.py
+``` bash
+git clone https://github.com/KrzysiekGdansk1985/financial-data-pipeline.git
+cd financial-data-pipeline
 ```
 
-Konfiguracja obejmuje między innymi:
+Create a local `.env` file (never commit credentials):
 
-- symbol instrumentu,
-- interwał danych,
-- zakres dat,
-- wielkość partii danych.
-
----
-
-## Konfiguracja PostgreSQL
-
-Dane dostępowe do PostgreSQL są przekazywane przez zmienne środowiskowe:
-
-```text
-POSTGRES_HOST
-POSTGRES_PORT
-POSTGRES_DB
-POSTGRES_USER
-POSTGRES_PASSWORD
-```
-
-Podczas lokalnego uruchamiania mogą znajdować się w pliku:
-
-```text
-.env
-```
-
-Przykładowa konfiguracja dla uruchamiania aplikacji bezpośrednio na Windowsie z PostgreSQL udostępnionym na porcie `5433`:
-
-```env
+``` dotenv
 POSTGRES_HOST=localhost
 POSTGRES_PORT=5433
 POSTGRES_DB=financial_data
 POSTGRES_USER=postgres
-POSTGRES_PASSWORD=your_password
+POSTGRES_PASSWORD=your_local_password
 ```
 
-Plik `.env` jest ignorowany przez Git i nie powinien być umieszczany w repozytorium.
+Set the desired ingestion range and batch size in `src/config.py`. Use completed daily candles when building historical datasets.
 
-W środowisku Docker Compose aplikacja łączy się z bazą przez:
+### Run with Docker Compose
 
-```text
-POSTGRES_HOST=db
-POSTGRES_PORT=5432
-```
-
-Wartości te są przekazywane do kontenera aplikacji przez `compose.yaml`.
-
----
-
-## Logging
-
-Projekt wykorzystuje moduł `logging` języka Python.
-
-Logi pozwalają śledzić między innymi:
-
-- rozpoczęcie i zakończenie pipeline'u,
-- komunikację z API,
-- liczbę pobranych rekordów,
-- wyniki walidacji,
-- wykonanie analizy SQL.
-
-Przykładowy przebieg:
-
-```text
-Pipeline started
-Status: 200
-Records: 10
-Missing values: 0
-Duplicate rows: 0
-OHLC validation: True
-Daily returns calculated
-Analytics records: 10
-Pipeline finished successfully
-```
-
----
-
-## Testy
-
-Do automatycznego testowania projektu wykorzystywany jest **pytest**.
-
-Projekt zawiera obecnie **12 testów**:
-
-- **11 testów jednostkowych**,
-- **1 test integracyjny z rzeczywistą bazą PostgreSQL**.
-
-Testy jednostkowe obejmują między innymi:
-
-- pobieranie danych z API,
-- obsługę błędów API,
-- transformację danych,
-- walidację danych,
-- główną funkcję pipeline'u,
-- warstwę odpowiedzialną za wykonanie analizy SQL.
-
-Tam, gdzie kod komunikuje się z zewnętrznymi usługami lub bazą danych, testy jednostkowe wykorzystują mockowanie. Dzięki temu nie wymagają rzeczywistego połączenia z Binance API ani PostgreSQL.
-
-### Test integracyjny PostgreSQL
-
-Test integracyjny znajduje się w:
-
-```text
-tests/test_integration_postgres.py
-```
-
-Test korzysta z rzeczywistej bazy:
-
-```text
-financial_data_test
-```
-
-i sprawdza pełną współpracę kodu Python, PostgreSQL oraz zapytania `sql/daily_returns.sql`.
-
-Test:
-
-1. przygotowuje tabelę `btc_ohlcv`,
-2. zapisuje kontrolowany zestaw danych do PostgreSQL,
-3. wykonuje rzeczywiste zapytanie SQL wykorzystujące `LAG()`,
-4. sprawdza liczbę zwróconych rekordów,
-5. sprawdza oczekiwane wartości `daily_return`.
-
-Test jest oznaczony markerem:
-
-```python
-@pytest.mark.integration
-```
-
-Marker `integration` jest zdefiniowany w:
-
-```text
-pytest.ini
-```
-
-### Fixture i `conftest.py`
-
-Wspólne przygotowanie środowiska testowego znajduje się w:
-
-```text
-tests/conftest.py
-```
-
-Fixture `postgres_test_db`:
-
-- ustawia bazę `financial_data_test`,
-- tworzy tabelę, jeżeli jeszcze nie istnieje,
-- sprawdza, czy test działa na bazie zakończonej nazwą `_test`,
-- czyści tabelę przed testem,
-- wykorzystuje `yield` do rozdzielenia setup i teardown,
-- ponownie czyści tabelę po zakończeniu testu.
-
-Dzięki temu test integracyjny działa w powtarzalnym, czystym środowisku.
-
-Uruchomienie wszystkich testów:
-
-```bash
-python -m pytest
-```
-
-Tylko testy jednostkowe:
-
-```bash
-python -m pytest -m "not integration"
-```
-
-Tylko testy integracyjne:
-
-```bash
-python -m pytest -m integration -v
-```
-
-Lokalne uruchomienie testu integracyjnego wymaga działającego PostgreSQL oraz utworzonej bazy `financial_data_test`.
-
----
-
-## Kontrola jakości kodu
-
-Do statycznej kontroli kodu wykorzystywany jest **Ruff**.
-
-Uruchomienie:
-
-```bash
-ruff check src tests
-```
-
----
-
-## Zależności
-
-Zależności zostały rozdzielone na zależności aplikacji i narzędzia developerskie.
-
-`requirements.txt` zawiera biblioteki wymagane do działania aplikacji:
-
-```text
-pandas
-psycopg
-python-dotenv
-requests
-```
-
-`requirements-dev.txt` zawiera dodatkowo narzędzia potrzebne podczas rozwoju i testowania projektu:
-
-```text
-pytest
-pytest-cov
-ruff
-```
-
-Instalacja zależności aplikacji:
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-Instalacja środowiska developerskiego:
-
-```bash
-python -m pip install -r requirements-dev.txt
-```
-
----
-
-## Docker
-
-Projekt posiada `Dockerfile`, który buduje obraz aplikacji Python.
-
-Obraz zawiera:
-
-- Python 3.13,
-- bibliotekę systemową `libpq5` potrzebną do komunikacji z PostgreSQL,
-- zależności aplikacji z `requirements.txt`,
-- kod aplikacji,
-- zapytania SQL.
-
-Domyślnym poleceniem uruchamianym przez obraz jest:
-
-```text
-python -m src.main
-```
-
-Budowanie samego obrazu:
-
-```bash
-docker build -t financial-data-pipeline:latest .
-```
-
----
-
-## Docker Compose
-
-Projekt wykorzystuje Docker Compose do uruchamiania aplikacji oraz PostgreSQL jako współpracujących usług.
-
-Konfiguracja znajduje się w:
-
-```text
-compose.yaml
-```
-
-Compose definiuje dwa serwisy:
-
-```text
-app
-db
-```
-
-`app` budowany jest na podstawie lokalnego `Dockerfile`.
-
-`db` wykorzystuje obraz:
-
-```text
-postgres:17
-```
-
-PostgreSQL posiada healthcheck wykorzystujący `pg_isready`.
-
-Dzięki:
-
-```yaml
-depends_on:
-  db:
-    condition: service_healthy
-```
-
-aplikacja uruchamia pipeline dopiero wtedy, gdy PostgreSQL jest gotowy do przyjmowania połączeń.
-
-Uruchomienie całego środowiska:
-
-```bash
+``` bash
 docker compose up --build
 ```
 
-Pipeline jest procesem jednorazowym. Po poprawnym wykonaniu serwis `app` kończy działanie z kodem `0`, natomiast PostgreSQL może nadal działać.
+Compose runs PostgreSQL 17 and the Python application. A `pg_isready` healthcheck gates application startup. The application connects to `db:5432` inside the Compose network; local clients connect to `localhost:5433`.
 
-Zatrzymanie środowiska:
+The pipeline is a one-shot process, not a scheduled service. PostgreSQL data persists in the named volume `postgres_data`.
 
-```bash
+``` bash
 docker compose down
 ```
 
----
+This stops the environment while retaining the volume. **Warning:** `docker compose down -v` deletes the database volume and its data.
 
-## Trwałość danych PostgreSQL
+### Run Python locally (Windows PowerShell)
 
-PostgreSQL wykorzystuje nazwany wolumen Docker:
-
-```text
-postgres_data
+``` powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+docker compose up -d db
+python -m src.main
 ```
 
-który jest podłączony do:
+For an existing database created with the earlier `TIMESTAMP` schema, `CREATE TABLE IF NOT EXISTS` does not migrate the column. Review and migrate existing data separately; only interpret old timestamps as UTC if that assumption is correct.
 
-```text
-/var/lib/postgresql/data
+## Testing and code quality
+
+Install development dependencies:
+
+``` bash
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 ```
 
-Dzięki temu dane PostgreSQL nie są przechowywane wyłącznie w systemie plików kontenera.
+The suite contains **15 unit test cases and 1 PostgreSQL integration test**.
 
-Polecenie:
+| Unit test area                    | Cases |
+|-----------------------------------|------:|
+| Database watermark                |     2 |
+| API extraction and error handling |     2 |
+| Pipeline orchestration            |     3 |
+| SQL runner                        |     1 |
+| Transformation and UTC            |     1 |
+| Data validation                   |     6 |
 
-```bash
-docker compose down
+Unit tests use `MagicMock`, `monkeypatch`, fixtures and parametrization to isolate external dependencies and control configuration.
+
+``` bash
+python -m pytest -m "not integration" -v
+python -m ruff check .
 ```
 
-usuwa kontenery i sieć Compose, ale pozostawia named volume oraz zapisane dane.
+### Integration test
 
-Polecenie:
+Start PostgreSQL and create the dedicated test database if it does not already exist:
 
-```bash
-docker compose down -v
+``` bash
+docker compose up -d db
+docker compose exec db psql -U postgres -d postgres -c "CREATE DATABASE financial_data_test;"
 ```
 
-usuwa również wolumen, a więc dane PostgreSQL przechowywane przez ten wolumen.
+Run the CREATE DATABASE command only once. The test fixture selects `financial_data_test`, checks the exact database name before setup, creates the table if needed, and truncates it before and after the test using `yield` and `try/finally`.
 
----
+**Use a disposable test database only:** the fixture deletes all rows from its `btc_ohlcv` table.
 
-## Komunikacja z PostgreSQL w Docker Compose
+The integration test writes three known records, executes the real SQL query, and verifies record count, UTC timestamps and expected daily returns (NULL, +10%, -10%).
 
-Wewnątrz sieci Docker Compose aplikacja łączy się z bazą za pomocą:
-
-```text
-db:5432
+``` bash
+python -m pytest -m integration -v
+python -m pytest -v
 ```
 
-`db` jest nazwą serwisu PostgreSQL i jest rozwiązywana przez wewnętrzny DNS Dockera.
+## CI/CD
 
-Mapowanie:
+The workflow in `.github/workflows/ci.yml` defines the following stages:
 
-```text
-5433:5432
+``` mermaid
+flowchart LR
+    T[Ruff and unit tests] --> I[PostgreSQL integration test]
+    I --> D[Docker build and push]
+    D --> H[Docker Hub]
 ```
 
-umożliwia natomiast dostęp do PostgreSQL z komputera hosta:
+The integration job uses a PostgreSQL 17 service container. The Docker publishing job depends on successful tests and runs on pushes to `master`; pull requests run quality checks and tests without publishing. Images are tagged with `latest` and the Git commit SHA.
 
-```text
-localhost:5433
-```
+Docker Hub image:
 
-Czyli:
-
-```text
-app container → db:5432
-Windows       → localhost:5433
-```
-
----
-
-## Docker Hub
-
-Obraz projektu jest publikowany na Docker Hub:
-
-```text
-krzysiekgdansk1985/financial-data-pipeline:latest
-```
-
-Pobranie obrazu:
-
-```bash
+``` bash
 docker pull krzysiekgdansk1985/financial-data-pipeline:latest
 ```
 
-Obraz zawiera aplikację i jej zależności Python. Do wykonania pipeline'u wymagany jest również dostęp do PostgreSQL oraz odpowiednia konfiguracja zmiennych środowiskowych.
+Running the image separately requires a reachable PostgreSQL instance and appropriate environment variables.
 
----
+## Limitations and future improvements
 
-## CI/CD – GitHub Actions
+- Add historical gap detection and a configurable lookback for late or corrected records.
+- Automatically determine the latest completed daily candle.
+- Add versioned schema migrations and more integration coverage, including UPSERT and incremental ingestion against a real database.
+- Introduce scheduled execution, orchestration (e.g. Airflow), monitoring and cloud deployment.
 
-Projekt wykorzystuje **GitHub Actions** do automatyzacji kontroli jakości kodu, testów jednostkowych, testów integracyjnych oraz budowania i publikowania obrazu Docker.
-
-Workflow znajduje się w:
-
-```text
-.github/workflows/ci.yml
-```
-
-Proces dla `push` do gałęzi `master` wygląda następująco:
-
-```text
-git push
-   │
-   ▼
-GitHub Actions
-   │
-   ▼
-test
-Ruff + unit tests
-   │
-   ▼
-integration
-PostgreSQL 17 + integration test
-   │
-   ▼
-docker
-Docker build + push
-   │
-   ▼
-Docker Hub
-```
-
-### Job `test`
-
-Job:
-
-- instaluje zależności z `requirements-dev.txt`,
-- uruchamia Ruff,
-- uruchamia 11 testów jednostkowych:
-
-```bash
-python -m pytest -m "not integration"
-```
-
-### Job `integration`
-
-Job `integration` jest uruchamiany po pomyślnym zakończeniu joba `test`.
-
-GitHub Actions uruchamia PostgreSQL 17 jako service container z bazą:
-
-```text
-financial_data_test
-```
-
-Service posiada healthcheck wykorzystujący `pg_isready`.
-
-Po osiągnięciu gotowości przez PostgreSQL uruchamiany jest:
-
-```bash
-python -m pytest -m integration
-```
-
-Test wykonuje rzeczywiste operacje na PostgreSQL i weryfikuje działanie analizy SQL.
-
-### Job `docker`
-
-Job `docker` zależy od pomyślnego zakończenia joba `integration`.
-
-Dla `push` do `master` obraz Docker jest budowany i publikowany na Docker Hub z dwoma tagami:
-
-```text
-latest
-<Git commit SHA>
-```
-
-Tag zawierający SHA commita pozwala jednoznacznie powiązać obraz Docker z konkretną wersją kodu źródłowego.
-
-Jeżeli którykolwiek wcześniejszy etap zakończy się błędem, obraz Docker nie zostanie opublikowany przez ten workflow.
-
-Dla `pull_request` uruchamiane są testy jednostkowe i integracyjne, natomiast publikowanie obrazu Docker jest pomijane.
-
----
-
-## Uruchomienie lokalne
-
-### 1. Utworzenie środowiska wirtualnego
-
-```bash
-python -m venv .venv
-```
-
-### 2. Aktywacja środowiska
-
-W PowerShell:
-
-```powershell
-.venv\Scripts\Activate.ps1
-```
-
-### 3. Instalacja zależności
-
-Do uruchomienia aplikacji:
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-Do rozwoju projektu, uruchamiania testów i Ruff:
-
-```bash
-python -m pip install -r requirements-dev.txt
-```
-
-### 4. Konfiguracja PostgreSQL
-
-Utwórz plik `.env` i ustaw parametry połączenia z PostgreSQL:
-
-```env
-POSTGRES_HOST=localhost
-POSTGRES_PORT=<port>
-POSTGRES_DB=<database>
-POSTGRES_USER=<user>
-POSTGRES_PASSWORD=<password>
-```
-
-### 5. Uruchomienie pipeline'u
-
-```bash
-python -m src.main
-```
-
-Pipeline:
-
-```text
-Binance API
-     │
-     ▼
-Pandas DataFrame
-     │
-     ▼
-Validation
-     │
-     ▼
-PostgreSQL
-     │
-     ▼
-SQL analytics
-```
-
----
-
-## Uruchomienie przy użyciu Docker Compose
-
-Utwórz plik `.env` zawierający konfigurację bazy, a następnie uruchom:
-
-```bash
-docker compose up --build
-```
-
-Docker Compose:
-
-1. uruchomi PostgreSQL,
-2. sprawdzi jego gotowość przy użyciu healthcheck,
-3. uruchomi aplikację,
-4. wykona pipeline,
-5. zapisze dane do PostgreSQL,
-6. zachowa dane w named volume `postgres_data`.
-
-Do zatrzymania środowiska:
-
-```bash
-docker compose down
-```
-
----
-
-## Technologie
-
-Projekt wykorzystuje:
-
-- **Python 3.13**
-- **Pandas**
-- **Requests**
-- **PostgreSQL 17**
-- **psycopg**
-- **python-dotenv**
-- **SQL**
-- **Pytest**
-- **pytest-cov**
-- **Ruff**
-- **Docker**
-- **Docker Compose**
-- **Git**
-- **GitHub**
-- **GitHub Actions**
-- **Docker Hub**
-- **Binance API**
-
----
-
-## Możliwe kierunki rozwoju
-
-Projekt jest rozwijany jako projekt edukacyjny i portfolio Data Engineering.
-
-Możliwe kolejne kroki:
-
-- pobieranie danych inkrementalnie zamiast całego skonfigurowanego zakresu,
-- dodanie automatycznego, cyklicznego uruchamiania pipeline'u,
-- wprowadzenie mechanizmu migracji schematu bazy danych,
-- wykorzystanie narzędzia do orkiestracji pipeline'ów, np. Airflow,
-- rozszerzenie zestawu testów integracyjnych.
-
----
-
-## Podsumowanie
-
-Projekt przedstawia kompletny przepływ danych:
-
-```text
-Binance API
-     │
-     ▼
-   Extract
-     │
-     ▼
- Transform
-     │
-     ▼
- Validate
-     │
-     ▼
-PostgreSQL
-     │
-     ▼
-SQL analytics
-     │
-     ▼
-Daily returns
-```
-
-Środowisko aplikacji i bazy danych jest zarządzane przez Docker Compose:
-
-```text
-Docker Compose
-     │
-     ├── app
-     │
-     └── PostgreSQL
-             │
-             ▼
-       persistent volume
-```
-
-Proces kontroli jakości i CI/CD:
-
-```text
-Ruff + unit tests
-        │
-        ▼
-PostgreSQL integration test
-        │
-        ▼
-Docker Build
-        │
-        ▼
-Docker Hub
-```
-
-Celem projektu jest praktyczne rozwijanie umiejętności związanych z **ETL, jakością danych, Pythonem, PostgreSQL, SQL, testowaniem jednostkowym i integracyjnym, konteneryzacją oraz CI/CD**.
+This is an educational portfolio project, not a production trading system or investment recommendation.

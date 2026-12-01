@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS btc_ohlcv (
-    open_time TIMESTAMP PRIMARY KEY,
+    open_time TIMESTAMPTZ PRIMARY KEY,
     open NUMERIC NOT NULL,
     high NUMERIC NOT NULL,
     low NUMERIC NOT NULL,

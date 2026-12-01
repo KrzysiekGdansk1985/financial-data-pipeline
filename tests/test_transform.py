@@ -22,8 +22,14 @@ def test_transform_data_converts_types():
 
     df = transform_data(all_data)
 
-    assert pd.api.types.is_datetime64_dtype(
-        df["open_time"]
+    assert isinstance(
+    df["open_time"].dtype, pd.DatetimeTZDtype
+    )
+
+    assert str(df["open_time"].dt.tz) == "UTC"
+
+    assert df["open_time"].iloc[0] == pd.Timestamp(
+    "2026-01-01 00:00:00", tz="UTC"
     )
 
     assert pd.api.types.is_float_dtype(

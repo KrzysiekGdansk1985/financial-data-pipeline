@@ -29,6 +29,14 @@ def get_db_config() -> dict[str, str]:
 
     return config
 
+def get_latest_open_time():
+    config = get_db_config()
+
+    with psycopg.connect(**config) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT MAX(open_time) FROM btc_ohlcv;")
+        row = cursor.fetchone()
+
+    return row[0]
 
 def create_table() -> None:
     with open("sql/create_btc_ohlcv.sql", "r", encoding="utf-8") as file:
